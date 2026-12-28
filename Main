@@ -54,11 +54,11 @@ local function saveConfig()
 end
 
 local Settings = {
-    etaRange               = 0.02,
-    dotThreshold           = 10,
+    etaRange               = 0.05,
+    dotThreshold           = 15,
     angleThreshold         = 40,
-    pingCompensation       = 0.2,
-    perfectParryMultiplier = 0.10,
+    pingCompensation       = 0.35,
+    perfectParryMultiplier = 1,
     ballMovingThreshold    = 0.5,
     threatFillTransparency = 0.34,
 }
