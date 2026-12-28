@@ -176,22 +176,17 @@ if not okHWID then
     return
 end
 
-local bustMain = "?t=" .. tostring(os.time()) .. "_" .. tostring(math.random(100000, 999999))
-local source = httpGet(MAIN_SCRIPT_URL .. bustMain, {
-    ["Cache-Control"] = "no-cache, no-store, must-revalidate",
-    ["Pragma"] = "no-cache",
-})
+local okMain, errMain = pcall(function()
+    local src = game:HttpGet(MAIN_SCRIPT_URL .. "?t=" .. os.time() .. "_" .. math.random(100000, 999999))
+    local fn, compileErr = loadstring(src)
+    if not fn then
+        error("compile error: " .. tostring(compileErr))
+    end
+    fn()
+end)
 
-if not source or source == "" then
-    pcall(function() player:Kick("Amar Parry: failed to load main script") end)
-    return
+if not okMain then
+    pcall(function()
+        player:Kick("Amar Parry: failed to load Main (" .. tostring(errMain) .. ")")
+    end)
 end
-
-local loader = loadstring or load
-local fn, compileErr = loader(source)
-if not fn then
-    pcall(function() player:Kick("Amar Parry: compile error: " .. tostring(compileErr)) end)
-    return
-end
-
-fn()
