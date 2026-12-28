@@ -1,0 +1,196 @@
+local Players      = game:GetService("Players")
+local HttpService  = game:GetService("HttpService")
+local player       = Players.LocalPlayer
+
+local REPO_OWNER = "provodada54-cmd"
+local REPO_NAME  = "Hwids"
+local FILE_NAME  = "HwidSDB_AM"
+local MAIN_SCRIPT_URL = "https://raw.githubusercontent.com/provodada54-cmd/Hwids/refs/heads/main/AmarParry.lua"
+
+local function normalize(s)
+    local str = tostring(s or ""):lower()
+    str = str:gsub("[^%w]", "")
+    return str
+end
+
+local function base64Decode(data)
+    local b = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    data = string.gsub(data, "[^" .. b .. "=]", "")
+    local res = data:gsub(".", function(x)
+        if x == "=" then return "" end
+        local r, f = "", (b:find(x) - 1)
+        for i = 6, 1, -1 do
+            r = r .. (f % 2^i - f % 2^(i - 1) > 0 and "1" or "0")
+        end
+        return r
+    end)
+    res = res:gsub("%d%d%d?%d?%d?%d?%d?%d?", function(x)
+        if #x ~= 8 then return "" end
+        local c = 0
+        for i = 1, 8 do
+            if x:sub(i, i) == "1" then c = c + 2^(8 - i) end
+        end
+        return string.char(c)
+    end)
+    return res
+end
+
+local function httpGet(url, headers)
+    if type(request) == "function" then
+        local ok, res = pcall(function()
+            return request({
+                Url = url,
+                Method = "GET",
+                Headers = headers or {},
+            })
+        end)
+        if ok and type(res) == "table" and type(res.Body) == "string" then
+            return res.Body, res.StatusCode
+        end
+    end
+    if type(http_request) == "function" then
+        local ok, res = pcall(function()
+            return http_request({
+                Url = url,
+                Method = "GET",
+                Headers = headers or {},
+            })
+        end)
+        if ok and type(res) == "table" and type(res.Body) == "string" then
+            return res.Body, res.StatusCode
+        end
+    end
+    local ok, body = pcall(function() return game:HttpGet(url) end)
+    if ok and type(body) == "string" then
+        return body, 200
+    end
+    return nil, 0
+end
+
+local function getMyHWIDCandidates()
+    local list = {}
+    if type(gethwid) ~= "function" then return list end
+    local ok, res = pcall(gethwid)
+    if not ok or res == nil then return list end
+    local function add(v)
+        if v == nil then return end
+        local s = tostring(v)
+        if s ~= "" then table.insert(list, s) end
+    end
+    if type(res) == "table" then
+        if #res > 0 then
+            add(table.concat(res, "-"))
+            add(table.concat(res, "|"))
+            add(table.concat(res, ""))
+            for _, v in ipairs(res) do add(v) end
+        end
+    else
+        add(res)
+    end
+    return list
+end
+
+local function parseLines(text)
+    local set = {}
+    local count = 0
+    if type(text) ~= "string" then return set, 0 end
+    for line in text:gmatch("[^\r\n]+") do
+        local trimmed = line:match("^%s*(.-)%s*$")
+        if trimmed ~= "" then
+            local n = normalize(trimmed)
+            if n ~= "" then
+                set[n] = true
+                count = count + 1
+            end
+        end
+    end
+    return set, count
+end
+
+local function fetchWhitelist()
+    local bust = tostring(os.time()) .. "_" .. tostring(math.random(100000, 999999))
+    local headers = {
+        ["Cache-Control"] = "no-cache, no-store, must-revalidate",
+        ["Pragma"] = "no-cache",
+        ["User-Agent"] = "AmarParry-Client",
+    }
+
+    local apiUrl = string.format(
+        "https://api.github.com/repos/%s/%s/contents/%s?ref=main&t=%s",
+        REPO_OWNER, REPO_NAME, FILE_NAME, bust
+    )
+    local body = httpGet(apiUrl, headers)
+    if body then
+        local ok, data = pcall(function() return HttpService:JSONDecode(body) end)
+        if ok and type(data) == "table" then
+            if type(data.size) == "number" and data.size <= 1 then
+                return nil, 0, "empty file"
+            end
+            if type(data.content) == "string" and data.content ~= "" then
+                local cleaned = data.content:gsub("%s+", "")
+                local decoded = base64Decode(cleaned)
+                local set, count = parseLines(decoded)
+                if count > 0 then
+                    return set, count, nil
+                end
+            end
+        end
+    end
+
+    local rawUrl = string.format(
+        "https://raw.githubusercontent.com/%s/%s/refs/heads/main/%s?t=%s",
+        REPO_OWNER, REPO_NAME, FILE_NAME, bust
+    )
+    local rawBody = httpGet(rawUrl, headers)
+    if rawBody then
+        local set, count = parseLines(rawBody)
+        if count > 0 then
+            return set, count, nil
+        end
+    end
+
+    return nil, 0, "whitelist empty"
+end
+
+local function verifyHWID()
+    local candidates = getMyHWIDCandidates()
+    if #candidates == 0 then return false, "gethwid unavailable" end
+
+    local allowed, count, err = fetchWhitelist()
+    if err then return false, err end
+    if not allowed or count == 0 then return false, "whitelist empty" end
+
+    for _, c in ipairs(candidates) do
+        local n = normalize(c)
+        if n ~= "" and allowed[n] then
+            return true
+        end
+    end
+
+    return false, "not whitelisted"
+end
+
+local okHWID, errHWID = verifyHWID()
+if not okHWID then
+    pcall(function() player:Kick("Amar Parry: HWID check failed (" .. tostring(errHWID) .. ")") end)
+    return
+end
+
+local bustMain = "?t=" .. tostring(os.time()) .. "_" .. tostring(math.random(100000, 999999))
+local source = httpGet(MAIN_SCRIPT_URL .. bustMain, {
+    ["Cache-Control"] = "no-cache, no-store, must-revalidate",
+    ["Pragma"] = "no-cache",
+})
+
+if not source or source == "" then
+    pcall(function() player:Kick("Amar Parry: failed to load main script") end)
+    return
+end
+
+local fn, compileErr = loadstring(source)
+if not fn then
+    pcall(function() player:Kick("Amar Parry: compile error: " .. tostring(compileErr)) end)
+    return
+end
+
+fn()
