@@ -5,7 +5,7 @@ local player       = Players.LocalPlayer
 local REPO_OWNER = "provodada54-cmd"
 local REPO_NAME  = "Hwids"
 local FILE_NAME  = "HwidSDB_AM"
-local MAIN_SCRIPT_URL = "https://raw.githubusercontent.com/provodada54-cmd/Hwids/refs/heads/main/AmarParry.lua"
+local MAIN_SCRIPT_URL = "https://raw.githubusercontent.com/provodada54-cmd/Hwids/refs/heads/main/Main"
 
 local function normalize(s)
     local str = tostring(s or ""):lower()
@@ -187,7 +187,8 @@ if not source or source == "" then
     return
 end
 
-local fn, compileErr = loadstring(source)
+local loader = loadstring or load
+local fn, compileErr = loader(source)
 if not fn then
     pcall(function() player:Kick("Amar Parry: compile error: " .. tostring(compileErr)) end)
     return
