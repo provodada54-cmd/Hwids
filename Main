@@ -1,0 +1,704 @@
+local RunService          = game:GetService("RunService")
+local Players             = game:GetService("Players")
+local VirtualInputManager = game:GetService("VirtualInputManager")
+local Workspace           = game:GetService("Workspace")
+local UserInputService    = game:GetService("UserInputService")
+local HttpService         = game:GetService("HttpService")
+local ReplicatedFirst     = game:GetService("ReplicatedFirst")
+
+local player = Players.LocalPlayer
+local genv = (type(getgenv) == "function") and getgenv() or _G
+
+if genv.AmarParryCleanup then
+    pcall(genv.AmarParryCleanup)
+    genv.AmarParryCleanup = nil
+end
+genv.AmarParryActive = false
+
+do
+    pcall(function()
+        local pg = player:FindFirstChild("PlayerGui")
+        if pg then
+            for _, g in ipairs(pg:GetChildren()) do
+                if g:IsA("ScreenGui") and (g.Name == "AmarParryGui" or g.Name:find("AmarParry")) then
+                    g:Destroy()
+                end
+            end
+        end
+    end)
+end
+
+genv.AmarParryActive = true
+
+local CONFIG_FILE = "AmarParry_config.json"
+
+local Config = {
+    Enabled = true,
+    Keybind = Enum.KeyCode.RightControl.Name,
+}
+
+if isfile and isfile(CONFIG_FILE) then
+    local ok, data = pcall(function() return HttpService:JSONDecode(readfile(CONFIG_FILE)) end)
+    if ok and type(data) == "table" then
+        Config.Enabled = data.Enabled ~= false
+        Config.Keybind = data.Keybind or Config.Keybind
+    end
+end
+
+local function saveConfig()
+    pcall(function()
+        if writefile then
+            writefile(CONFIG_FILE, HttpService:JSONEncode(Config))
+        end
+    end)
+end
+
+local Settings = {
+    etaRange               = 0.02,
+    dotThreshold           = 10,
+    angleThreshold         = 40,
+    pingCompensation       = 0.2,
+    perfectParryMultiplier = 0.10,
+    ballMovingThreshold    = 0.5,
+    threatFillTransparency = 0.34,
+}
+
+local Cache = {
+    RealBalls  = {},
+    RealBall   = nil,
+    FireBalls  = {},
+    FireBall   = nil,
+    LastRender = 0,
+}
+
+local State = {
+    targetBall = nil,
+    lastParryTime = 0,
+    parryState = false,
+}
+
+local Sword = nil
+local lastModuleParry = 0
+local MODULE_PARRY_COOLDOWN = 0.0001
+local hookedObjects = {}
+local hookFound = false
+local heartbeatConn = nil
+
+task.spawn(function()
+    for _ = 1, 120 do
+        if not genv.AmarParryActive then break end
+        local ok, pc = pcall(function()
+            local classes = ReplicatedFirst:FindFirstChild("Classes")
+            if not classes then return nil end
+            local mod = classes:FindFirstChild("PlayerControl")
+            if not mod then return nil end
+            return require(mod)
+        end)
+        if ok and pc and pc.Sword then
+            Sword = pc.Sword
+            break
+        end
+        task.wait(0.5)
+    end
+end)
+
+local function hookBallClass(Object)
+    if type(Object) ~= "table" or hookedObjects[Object] then return false end
+    if type(rawget(Object, "Render")) ~= "function" or type(rawget(Object, "new")) ~= "function" then
+        return false
+    end
+
+    hookedObjects[Object] = true
+    hookFound = true
+
+    local Render = Object.Render
+    Object.Render = function(self)
+        local ballType  = self.type or self.Type or "Unknown"
+        local isPhasing = self.isPhasingThrough
+
+        if ballType == "Fire" then
+            if not Cache.FireBalls then Cache.FireBalls = {} end
+            local fd = Cache.FireBalls[self.Body]
+            if not fd then
+                Cache.FireBalls[self.Body] = {}
+                fd = Cache.FireBalls[self.Body]
+                fd.Data = self
+                fd.Object = self.Body
+                fd.FireBall = true
+                fd.Parried = false
+            end
+            fd.BallType = "Fire"
+            fd.Position = self.Position
+            fd.FireTarget = self.Target
+            fd.DistanceTraversed = fd.Position - (fd.LastPosition or fd.Position)
+            local dt = os.clock() - (Cache.LastRender or 0.016)
+            fd.ObjectVelocity = (dt > 0 and dt < 1) and fd.DistanceTraversed / dt or Vector3.zero
+            fd.LastPosition = fd.Position
+            if fd.Position then
+                local char = player.Character
+                if char then
+                    local rp = char:FindFirstChild("HumanoidRootPart")
+                    if rp then
+                        fd.DistanceFromPlayer = (fd.Position - rp.Position).Magnitude
+                    end
+                end
+            end
+            if Cache.FireBall then
+                if Cache.FireBall ~= fd and fd.DistanceFromPlayer and Cache.FireBall.DistanceFromPlayer and fd.DistanceFromPlayer < Cache.FireBall.DistanceFromPlayer then
+                    Cache.FireBall = fd
+                end
+            else
+                Cache.FireBall = fd
+            end
+            if self.Body then
+                self.Body.Destroying:Connect(function()
+                    Cache.FireBalls[self.Body] = nil
+                    if Cache.FireBall == fd then
+                        Cache.FireBall = nil
+                        for _, b in pairs(Cache.FireBalls) do
+                            if b and b.Object and b.Object.Parent then Cache.FireBall = b; break end
+                        end
+                    end
+                end)
+            end
+        else
+            if not Cache.RealBalls then Cache.RealBalls = {} end
+            local rd = Cache.RealBalls[self.Body]
+            if not rd then
+                Cache.RealBalls[self.Body] = {}
+                rd = Cache.RealBalls[self.Body]
+                rd.Data = self
+                rd.Object = self.Body
+                rd.RealBall = true
+                rd.Parried = false
+            end
+            local isFake = isPhasing or ballType == "Fake"
+            rd.BallType = isFake and "Fake" or ballType
+            rd.isFake = isFake
+            if self.TargetUserId then
+                local newId = tonumber(self.TargetUserId)
+                if not rd.Target or rd.Target.UserId ~= newId then
+                    rd.Target = Players:GetPlayerByUserId(newId)
+                    rd.TargetTimestamp = os.clock()
+                end
+            end
+            rd.isPhasingThrough = isPhasing
+            rd.Position = self.Position
+            rd.DistanceTraversed = rd.Position - (rd.LastPosition or rd.Position)
+            local lrt = Cache.LastRender or 0
+            if lrt == 0 then lrt = 0.016 end
+            local dt = os.clock() - lrt
+            rd.ObjectVelocity = dt > 0 and rd.DistanceTraversed / dt or Vector3.zero
+            rd.LastObjectVelocity = rd.ObjectVelocity
+            rd.LastPosition = rd.Position
+            if self.Target then
+                rd.DistanceFromTarget = rd.Position - self.Target.Position
+            end
+            if Cache.RealBall then
+                if Cache.RealBall ~= rd and rd.DistanceFromTarget and Cache.RealBall.DistanceFromTarget and rd.DistanceFromTarget.Magnitude < Cache.RealBall.DistanceFromTarget.Magnitude then
+                    Cache.RealBall = rd
+                end
+            else
+                Cache.RealBall = rd
+            end
+            if self.Body then
+                self.Body.Destroying:Connect(function()
+                    Cache.RealBalls[self.Body] = nil
+                    if Cache.RealBall == rd then
+                        Cache.RealBall = nil
+                        for _, b in pairs(Cache.RealBalls) do
+                            if b and b.Object and b.Object.Parent then Cache.RealBall = b; break end
+                        end
+                    end
+                end)
+            end
+        end
+
+        local result = Render(self)
+        Cache.LastRender = os.clock()
+        return result
+    end
+    return true
+end
+
+local function scanAndHook()
+    if hookFound then return end
+    pcall(function()
+        for _, v in pairs(getgc(true)) do
+            if type(v) == "table" then
+                if hookBallClass(v) then return end
+                local req = rawget(v, "Required")
+                if req ~= nil then
+                    local ok, upvals = pcall(debug.getupvalues, req)
+                    if ok and type(upvals) == "table" then
+                        for _, u in pairs(upvals) do
+                            if hookBallClass(u) then return end
+                        end
+                    end
+                end
+            elseif type(v) == "function" then
+                local ok, upvals = pcall(debug.getupvalues, v)
+                if ok and type(upvals) == "table" then
+                    for _, u in pairs(upvals) do
+                        if hookBallClass(u) then return end
+                    end
+                end
+            end
+        end
+    end)
+end
+
+scanAndHook()
+
+task.spawn(function()
+    for _ = 1, 30 do
+        if hookFound or not genv.AmarParryActive then break end
+        task.wait(1)
+        scanAndHook()
+    end
+end)
+
+local function checkPlayerHighlightThreat()
+    local character = player.Character
+    if not character then return false end
+    local highlight = character:FindFirstChildWhichIsA("Highlight")
+    if not highlight or not highlight.Enabled then return false end
+    return math.abs(highlight.FillTransparency - Settings.threatFillTransparency) < 0.001
+end
+
+local function IsAbilityActive()
+    local character = player.Character
+    if not character then return false end
+    local humanoidRootPart = character:FindFirstChild("HumanoidRootPart")
+    if not humanoidRootPart then return false end
+    local deflectBillboard = humanoidRootPart:FindFirstChild("DeflectBillboardGui")
+    if not deflectBillboard then return false end
+    local activeAbilityLabel = deflectBillboard:FindFirstChild("ActiveAbilityLabel")
+    if not activeAbilityLabel then return false end
+    return activeAbilityLabel.Visible
+end
+
+local function getPing()
+    local ok, p = pcall(function() return player:GetNetworkPing() end)
+    return ok and p or 0.05
+end
+
+local function getETA(dest, pos, vel, offset)
+    local dist = dest - pos
+    if offset and offset > 0 then dist = dist - dist.Unit * offset end
+    return dist / math.max(vel.Magnitude, 0.001)
+end
+
+local function getDot(dest, pos, dir, offset)
+    local dist = dest - pos
+    if offset and offset > 0 then dist = dist - dist.Unit * offset end
+    if dist.Magnitude < 0.001 or dir.Magnitude < 0.001 then return 0 end
+    local d = dist.Unit:Dot(dir.Unit)
+    return d == d and d or 0
+end
+
+local function isDeflectable(objPos, projPos, vel, ping, delta, playerMoveDot)
+    local pcm = Settings.pingCompensation
+    local ppm = Settings.perfectParryMultiplier
+    local angleRad = math.rad(Settings.angleThreshold)
+    local etaThreshold = Settings.etaRange + ((ping + delta) * pcm) + ((math.abs(math.clamp(playerMoveDot, -1, 1)) * (1 - ppm)) * ((ping + delta) * pcm))
+    local dotThreshold = math.rad(Settings.dotThreshold) + (math.rad(90 * ((ping + delta) * pcm))) + ((math.acos(math.clamp(playerMoveDot, -1, 1)) * math.abs(math.clamp(playerMoveDot, -1, 1))) / math.pi)
+    local eta1 = getETA(objPos, projPos, vel)
+    local eta2 = getETA(objPos, projPos, vel, 2.5)
+    local dot1 = math.acos(math.clamp(getDot(objPos, projPos, vel), -1, 1))
+    local dot2 = math.acos(math.clamp(getDot(objPos, projPos, vel, 2.5), -1, 1))
+    if eta1.Magnitude <= etaThreshold and dot1 <= dotThreshold and dot1 <= angleRad then return true end
+    if eta2.Magnitude <= etaThreshold and dot2 <= dotThreshold and dot2 <= angleRad then return true end
+    local fbETA = getETA(objPos, projPos, vel)
+    local fbDot = getDot(objPos, projPos, vel)
+    local fbDist = (objPos - projPos).Magnitude
+    if fbETA.Magnitude <= 0.3 + (ping + delta) and math.acos(math.clamp(fbDot, -1, 1)) <= math.min(math.rad(60), angleRad) and fbDist <= 8 + (8 * (ping + delta)) + (playerMoveDot > 0 and playerMoveDot * 4 or playerMoveDot < 0 and -playerMoveDot * 4 or 0) then
+        return true
+    end
+    if fbDist <= 3 + (8 * (ping + delta)) + (playerMoveDot > 0 and playerMoveDot * 3 or playerMoveDot < 0 and -playerMoveDot * 3 or 0) then
+        return true
+    end
+    return false
+end
+
+local function getFireBallParryDistance(speed)
+    if speed >= 250 then return 25
+    elseif speed >= 200 then return 22
+    elseif speed >= 150 then return 18
+    elseif speed >= 100 then return 15
+    elseif speed >= 50 then return 10
+    elseif speed >= 11 then return 6
+    else return 3 end
+end
+
+local function doModuleParry()
+    if not genv.AmarParryActive then return false end
+    if not Sword then return false end
+    local okC, canUse = pcall(function() return Sword:CanUse() end)
+    if not okC or not canUse then return false end
+    local now = os.clock()
+    if now - lastModuleParry < MODULE_PARRY_COOLDOWN then return false end
+    lastModuleParry = now
+    VirtualInputManager:SendKeyEvent(true, "F", false, game)
+    VirtualInputManager:SendKeyEvent(false, "F", false, game)
+    return true
+end
+
+local function tryParryFireBall(fireBall, pPos, character)
+    if not fireBall or not fireBall.Position then return false end
+    local fireTarget = fireBall.FireTarget
+    if not fireTarget or not fireTarget:IsA("BasePart") then return false end
+    if fireTarget.Parent ~= character then return false end
+    local ballSpeed = fireBall.ObjectVelocity and fireBall.ObjectVelocity.Magnitude or 0
+    if (fireBall.Position - pPos).Magnitude > getFireBallParryDistance(ballSpeed) then return false end
+    return doModuleParry()
+end
+
+local function tryParryBall(ballPos, ballVel, ballPart, pPos, character, ping)
+    if not ballPos or not ballVel then return false end
+    if ballVel.Magnitude <= Settings.ballMovingThreshold then return false end
+    if not checkPlayerHighlightThreat() then return false end
+    local rb = Cache.RealBall
+    if rb and (rb.isPhasingThrough or rb.isFake or rb.BallType == "Fake") then return false end
+
+    local playerVel = Vector3.zero
+    pcall(function() playerVel = character.HumanoidRootPart.AssemblyLinearVelocity end)
+    local delta = 0.025
+    local predictedPlayerPos = pPos - (playerVel * (ping + delta))
+    local predictedBallPos = ballPos + (ballVel * (ping + delta))
+    local playerMoveDot = playerVel.Magnitude > 1 and getDot(ballPos, pPos, playerVel) or 0
+    local predictedPlayerMoveDot = playerVel.Magnitude > 1 and getDot(predictedBallPos, predictedPlayerPos, playerVel) or 0
+
+    local pass1 = isDeflectable(pPos, ballPos, ballVel, ping, delta, playerMoveDot)
+    local pass2 = isDeflectable(predictedPlayerPos, predictedBallPos, ballVel, ping, delta, predictedPlayerMoveDot)
+    if not (pass1 or pass2) then return false end
+
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    local filter = {}
+    if ballPart then table.insert(filter, ballPart) end
+    for _, p in pairs(Players:GetPlayers()) do
+        if p.Character then table.insert(filter, p.Character) end
+    end
+    params.FilterDescendantsInstances = filter
+
+    local dir = ballPos - pPos
+    if dir.Magnitude > 0.1 then
+        local rayR = Workspace:Raycast(pPos, dir.Unit * math.min(dir.Magnitude, 1000), params)
+        if rayR and rayR.Instance and rayR.Instance.Transparency < 0.9 then return false end
+    end
+    return doModuleParry()
+end
+
+local function tryParry()
+    if not genv.AmarParryActive then return end
+    State.parryState = false
+    if not Config.Enabled then return end
+    if IsAbilityActive() then return end
+
+    local currentTime = tick()
+    if currentTime - State.lastParryTime < 0.00000000001 then return end
+
+    local character = player.Character
+    if not character or not character:FindFirstChild("HumanoidRootPart") then return end
+    local pPos = character.HumanoidRootPart.Position
+    local ping = getPing()
+
+    local fb = Cache.FireBall
+    if fb and fb.Position then
+        if tryParryFireBall(fb, pPos, character) then
+            State.parryState = true
+            State.lastParryTime = currentTime
+            return
+        end
+    end
+
+    local rb = Cache.RealBall
+    if rb and rb.Position and rb.ObjectVelocity then
+        if tryParryBall(rb.Position, rb.ObjectVelocity, rb.Object, pPos, character, ping) then
+            State.parryState = true
+            State.lastParryTime = currentTime
+            return
+        end
+    end
+end
+
+local parentGui = player:WaitForChild("PlayerGui")
+
+local gui = Instance.new("ScreenGui")
+gui.Name = "AmarParryGui"
+gui.ResetOnSpawn = false
+gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+gui.Parent = parentGui
+
+local main = Instance.new("Frame")
+main.Name = "Menu"
+main.Size = UDim2.new(0, 210, 0, 190)
+main.Position = UDim2.new(0, 30, 0, 30)
+main.BackgroundColor3 = Color3.fromRGB(255, 130, 185)
+main.BorderSizePixel = 0
+main.Active = true
+main.Parent = gui
+
+local mainCorner = Instance.new("UICorner")
+mainCorner.CornerRadius = UDim.new(0, 28)
+mainCorner.Parent = main
+
+local mainStroke = Instance.new("UIStroke")
+mainStroke.Color = Color3.fromRGB(215, 55, 130)
+mainStroke.Thickness = 5
+mainStroke.Parent = main
+
+local mainGrad = Instance.new("UIGradient")
+mainGrad.Color = ColorSequence.new({
+    ColorSequenceKeypoint.new(0, Color3.fromRGB(255, 155, 205)),
+    ColorSequenceKeypoint.new(0.55, Color3.fromRGB(255, 120, 180)),
+    ColorSequenceKeypoint.new(1, Color3.fromRGB(245, 95, 160)),
+})
+mainGrad.Rotation = 90
+mainGrad.Parent = main
+
+local innerFrame = Instance.new("Frame")
+innerFrame.Name = "Inner"
+innerFrame.Size = UDim2.new(1, -14, 1, -14)
+innerFrame.Position = UDim2.new(0, 7, 0, 7)
+innerFrame.BackgroundTransparency = 1
+innerFrame.Parent = main
+
+local innerCorner = Instance.new("UICorner")
+innerCorner.CornerRadius = UDim.new(0, 22)
+innerCorner.Parent = innerFrame
+
+local innerStroke = Instance.new("UIStroke")
+innerStroke.Color = Color3.fromRGB(255, 205, 230)
+innerStroke.Thickness = 2.5
+innerStroke.Transparency = 0.15
+innerStroke.Parent = innerFrame
+
+local title = Instance.new("TextLabel")
+title.Name = "Title"
+title.Size = UDim2.new(1, -20, 0, 42)
+title.Position = UDim2.new(0, 10, 0, 10)
+title.BackgroundTransparency = 1
+title.Text = "AMAR PARRY"
+title.Font = Enum.Font.FredokaOne
+title.TextSize = 24
+title.TextColor3 = Color3.fromRGB(255, 255, 255)
+title.Parent = main
+
+local titleStroke = Instance.new("UIStroke")
+titleStroke.Color = Color3.fromRGB(195, 40, 110)
+titleStroke.Thickness = 2.5
+titleStroke.Parent = title
+
+local function makeButton(text, posY, height)
+    local btn = Instance.new("TextButton")
+    btn.Name = text
+    btn.Size = UDim2.new(1, -36, 0, height or 42)
+    btn.Position = UDim2.new(0, 18, 0, posY)
+    btn.BackgroundColor3 = Color3.fromRGB(255, 100, 165)
+    btn.BorderSizePixel = 0
+    btn.AutoButtonColor = false
+    btn.Text = ""
+    btn.Parent = main
+
+    local corner = Instance.new("UICorner")
+    corner.CornerRadius = UDim.new(0, 12)
+    corner.Parent = btn
+
+    local grad = Instance.new("UIGradient")
+    grad.Color = ColorSequence.new({
+        ColorSequenceKeypoint.new(0, Color3.fromRGB(255, 165, 210)),
+        ColorSequenceKeypoint.new(0.5, Color3.fromRGB(255, 120, 180)),
+        ColorSequenceKeypoint.new(1, Color3.fromRGB(255, 85, 155)),
+    })
+    grad.Rotation = 90
+    grad.Parent = btn
+
+    local stroke = Instance.new("UIStroke")
+    stroke.Color = Color3.fromRGB(255, 215, 238)
+    stroke.Thickness = 2.5
+    stroke.Transparency = 0.1
+    stroke.Parent = btn
+
+    local lbl = Instance.new("TextLabel")
+    lbl.Name = "Label"
+    lbl.Size = UDim2.new(1, 0, 1, 0)
+    lbl.BackgroundTransparency = 1
+    lbl.Text = text
+    lbl.Font = Enum.Font.FredokaOne
+    lbl.TextSize = 18
+    lbl.TextColor3 = Color3.fromRGB(255, 255, 255)
+    lbl.Parent = btn
+
+    local lblStroke = Instance.new("UIStroke")
+    lblStroke.Color = Color3.fromRGB(190, 40, 110)
+    lblStroke.Thickness = 2
+    lblStroke.Parent = lbl
+
+    return btn, lbl, grad
+end
+
+local toggleBtn, toggleLbl, toggleGrad = makeButton("PARRY: ON", 62, 46)
+local bindBtn, bindLbl, bindGrad = makeButton("BIND: " .. Config.Keybind, 116, 46)
+
+local closeBtn = Instance.new("TextButton")
+closeBtn.Name = "Close"
+closeBtn.Size = UDim2.new(0, 38, 0, 38)
+closeBtn.AnchorPoint = Vector2.new(1, 1)
+closeBtn.Position = UDim2.new(1, 10, 1, 10)
+closeBtn.BackgroundColor3 = Color3.fromRGB(255, 130, 185)
+closeBtn.BorderSizePixel = 0
+closeBtn.AutoButtonColor = false
+closeBtn.Text = ""
+closeBtn.ZIndex = 10
+closeBtn.Parent = main
+
+local closeCorner = Instance.new("UICorner")
+closeCorner.CornerRadius = UDim.new(1, 0)
+closeCorner.Parent = closeBtn
+
+local closeStroke = Instance.new("UIStroke")
+closeStroke.Color = Color3.fromRGB(215, 55, 130)
+closeStroke.Thickness = 4
+closeStroke.Parent = closeBtn
+
+local closeGrad = Instance.new("UIGradient")
+closeGrad.Color = ColorSequence.new({
+    ColorSequenceKeypoint.new(0, Color3.fromRGB(255, 170, 215)),
+    ColorSequenceKeypoint.new(1, Color3.fromRGB(245, 95, 160)),
+})
+closeGrad.Rotation = 90
+closeGrad.Parent = closeBtn
+
+local closeLbl = Instance.new("TextLabel")
+closeLbl.Size = UDim2.new(1, 0, 1, 0)
+closeLbl.BackgroundTransparency = 1
+closeLbl.Text = "X"
+closeLbl.Font = Enum.Font.FredokaOne
+closeLbl.TextSize = 22
+closeLbl.TextColor3 = Color3.fromRGB(255, 255, 255)
+closeLbl.Parent = closeBtn
+
+local closeLblStroke = Instance.new("UIStroke")
+closeLblStroke.Color = Color3.fromRGB(190, 40, 110)
+closeLblStroke.Thickness = 2
+closeLblStroke.Parent = closeLbl
+
+local reopenBtn = Instance.new("TextButton")
+reopenBtn.Name = "Reopen"
+reopenBtn.Size = UDim2.new(0, 46, 0, 46)
+reopenBtn.Position = UDim2.new(0, 30, 0, 30)
+reopenBtn.BackgroundColor3 = Color3.fromRGB(255, 120, 180)
+reopenBtn.BorderSizePixel = 0
+reopenBtn.AutoButtonColor = false
+reopenBtn.Text = "AM"
+reopenBtn.Font = Enum.Font.FredokaOne
+reopenBtn.TextSize = 18
+reopenBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+reopenBtn.Visible = false
+reopenBtn.Parent = gui
+
+local reopenCorner = Instance.new("UICorner")
+reopenCorner.CornerRadius = UDim.new(1, 0)
+reopenCorner.Parent = reopenBtn
+
+local reopenStroke = Instance.new("UIStroke")
+reopenStroke.Color = Color3.fromRGB(215, 55, 130)
+reopenStroke.Thickness = 4
+reopenStroke.Parent = reopenBtn
+
+local dragging, dragStart, startPos
+main.InputBegan:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+        dragging = true
+        dragStart = input.Position
+        startPos = main.Position
+        input.Changed:Connect(function()
+            if input.UserInputState == Enum.UserInputState.End then
+                dragging = false
+            end
+        end)
+    end
+end)
+
+UserInputService.InputChanged:Connect(function(input)
+    if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+        local delta = input.Position - dragStart
+        main.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X, startPos.Y.Scale, startPos.Y.Offset + delta.Y)
+    end
+end)
+
+local listening = false
+
+local function updateUI()
+    toggleLbl.Text = "PARRY: " .. (Config.Enabled and "ON" or "OFF")
+    toggleGrad.Color = Config.Enabled
+        and ColorSequence.new({
+            ColorSequenceKeypoint.new(0, Color3.fromRGB(255, 165, 210)),
+            ColorSequenceKeypoint.new(0.5, Color3.fromRGB(255, 120, 180)),
+            ColorSequenceKeypoint.new(1, Color3.fromRGB(255, 85, 155)),
+        })
+        or ColorSequence.new({
+            ColorSequenceKeypoint.new(0, Color3.fromRGB(190, 110, 145)),
+            ColorSequenceKeypoint.new(1, Color3.fromRGB(145, 75, 110)),
+        })
+    bindLbl.Text = listening and "PRESS KEY..." or ("BIND: " .. Config.Keybind)
+end
+
+updateUI()
+
+toggleBtn.MouseButton1Click:Connect(function()
+    Config.Enabled = not Config.Enabled
+    updateUI()
+    saveConfig()
+end)
+
+bindBtn.MouseButton1Click:Connect(function()
+    listening = not listening
+    updateUI()
+end)
+
+closeBtn.MouseButton1Click:Connect(function()
+    main.Visible = false
+    reopenBtn.Visible = true
+end)
+
+reopenBtn.MouseButton1Click:Connect(function()
+    main.Visible = true
+    reopenBtn.Visible = false
+end)
+
+UserInputService.InputBegan:Connect(function(input, gameProcessed)
+    if gameProcessed then return end
+    if listening then
+        if input.UserInputType == Enum.UserInputType.Keyboard then
+            Config.Keybind = input.KeyCode.Name
+            listening = false
+            updateUI()
+            saveConfig()
+        end
+        return
+    end
+    if input.UserInputType == Enum.UserInputType.Keyboard and input.KeyCode.Name == Config.Keybind then
+        Config.Enabled = not Config.Enabled
+        updateUI()
+        saveConfig()
+    end
+end)
+
+heartbeatConn = RunService.Heartbeat:Connect(function()
+    pcall(tryParry)
+end)
+
+genv.AmarParryCleanup = function()
+    genv.AmarParryActive = false
+    if heartbeatConn then
+        pcall(function() heartbeatConn:Disconnect() end)
+        heartbeatConn = nil
+    end
+    if gui then
+        pcall(function() gui:Destroy() end)
+        gui = nil
+    end
+end
